@@ -2,6 +2,7 @@ import makeWASocket, {
   DisconnectReason,
   WASocket,
   fetchLatestBaileysVersion,
+  makeCacheableSignalKeyStore,
 } from '@whiskeysockets/baileys';
 import { PrismaClient } from '@prisma/client';
 import Redis from 'ioredis';
@@ -20,6 +21,21 @@ export class SessionManager {
   private readonly retryAttempts = new Map<string, number>();
   private readonly reconnectTimers = new Map<string, NodeJS.Timeout>();
   private readonly intentionallyClosing = new Set<string>();
+  private readonly sentMessageCache = new Map<string, { conversation: string }>();
+  private readonly msgRetryStore = new Map<string, unknown>();
+  private readonly msgRetryCounterCache = {
+    get: <T>(key: string) => this.msgRetryStore.get(key) as T | undefined,
+    set: <T>(key: string, value: T) => {
+      if (this.msgRetryStore.size > 2000) this.msgRetryStore.clear();
+      this.msgRetryStore.set(key, value);
+    },
+    del: (key: string) => {
+      this.msgRetryStore.delete(key);
+    },
+    flushAll: () => {
+      this.msgRetryStore.clear();
+    },
+  };
 
   constructor(
     private readonly prisma: PrismaClient,
@@ -82,14 +98,32 @@ export class SessionManager {
       version: [2, 3000, 1015901307] as [number, number, number],
     }));
 
+    const baileysLogger = pino({ level: 'silent' }) as any;
     const sock = makeWASocket({
       version,
-      auth: state,
-      logger: pino({ level: 'silent' }) as any,
+      auth: {
+        creds: state.creds,
+        keys: makeCacheableSignalKeyStore(state.keys, baileysLogger),
+      },
+      logger: baileysLogger,
       printQRInTerminal: false,
       browser: ['WAutomator', 'Chrome', '120.0.0'],
       syncFullHistory: false,
       markOnlineOnConnect: false,
+      msgRetryCounterCache: this.msgRetryCounterCache,
+      getMessage: async (key) => {
+        if (!key.id) return undefined;
+        const cached = this.sentMessageCache.get(key.id);
+        if (cached) return cached;
+        const row = await this.prisma.message
+          .findUnique({
+            where: { waMessageId: key.id },
+            select: { content: true },
+          })
+          .catch(() => null);
+        const body = (row?.content as any)?.body;
+        return typeof body === 'string' ? { conversation: body } : undefined;
+      },
     });
 
     this.sessions.set(channelId, sock);
@@ -380,6 +414,10 @@ export class SessionManager {
     const cleanPhone = toPhone.replace(/\D/g, '');
     const jid = `${cleanPhone}@s.whatsapp.net`;
     const sent = await sock.sendMessage(jid, { text });
+    if (sent?.key?.id) {
+      if (this.sentMessageCache.size > 500) this.sentMessageCache.clear();
+      this.sentMessageCache.set(sent.key.id, { conversation: text });
+    }
     return { waMessageId: sent?.key?.id ?? undefined };
   }
 

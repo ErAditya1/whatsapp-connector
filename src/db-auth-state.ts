@@ -35,13 +35,19 @@ export async function useDbAuthState(
     creds = initAuthCreds();
   }
 
-  const persist = async () => {
-    const credsEnc = crypto.encrypt(JSON.stringify(creds, BufferJSON.replacer));
-    await prisma.linkedDeviceSession.upsert({
-      where: { channelId },
-      update: { credsEnc, keysEnc: keysMap },
-      create: { channelId, credsEnc, keysEnc: keysMap },
-    });
+  let persistChain: Promise<void> = Promise.resolve();
+  const persist = () => {
+    persistChain = persistChain
+      .catch(() => {})
+      .then(async () => {
+        const credsEnc = crypto.encrypt(JSON.stringify(creds, BufferJSON.replacer));
+        await prisma.linkedDeviceSession.upsert({
+          where: { channelId },
+          update: { credsEnc, keysEnc: keysMap },
+          create: { channelId, credsEnc, keysEnc: keysMap },
+        });
+      });
+    return persistChain;
   };
 
   const state: AuthenticationState = {
