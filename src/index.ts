@@ -82,7 +82,7 @@ async function bootstrap() {
     }
 
     if (messageId && result.waMessageId) {
-      await prisma.message
+      const updated = await prisma.message
         .update({
           where: { id: messageId },
           data: {
@@ -90,8 +90,27 @@ async function bootstrap() {
             status: 'SENT',
             sentAt: new Date(),
           },
+          select: { organizationId: true },
         })
-        .catch(() => {});
+        .catch(() => null);
+      if (updated) {
+        await redis
+          .xadd(
+            'gateway_events',
+            '*',
+            'type',
+            'message.status',
+            'payload',
+            JSON.stringify({
+              channelId,
+              organizationId: updated.organizationId,
+              messageId,
+              waMessageId: result.waMessageId,
+              status: 'SENT',
+            }),
+          )
+          .catch(() => {});
+      }
     }
 
     logger.info(
