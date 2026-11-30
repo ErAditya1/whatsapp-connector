@@ -1,0 +1,774 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ─────────────────────────────────────────────
+// Organizations (Multi-tenant workspaces)
+// ─────────────────────────────────────────────
+model Organization {
+  id        String   @id @default(uuid())
+  name      String
+  slug      String   @unique
+  isActive  Boolean  @default(true)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  memberships   Membership[]
+  activeUsers   User[]       @relation("ActiveOrganization")
+  apiKeys       ApiKey[]
+  whatsappConfig WhatsappConfig?
+  channels      Channel[]
+  bots          Bot[]
+  flows         Flow[]
+  segments      Segment[]
+  automation    AutomationConfig?
+  toolExecutions ToolExecution[]
+  conversations Conversation[]
+  cannedReplies CannedReply[]
+  invitations   Invitation[]
+  campaigns     Campaign[]
+  contacts      Contact[]
+  messages      Message[]
+  billing       Billing?
+  chatbotConfig ChatbotConfig?
+  auditLogs     AuditLog[]
+
+  @@map("organizations")
+}
+
+// ─────────────────────────────────────────────
+// Users
+// ─────────────────────────────────────────────
+model User {
+  id              String   @id @default(uuid())
+  email           String   @unique
+  password        String
+  name            String?
+  role            Role     @default(MEMBER)
+  isActive        Boolean  @default(true)
+  isEmailVerified Boolean  @default(false)
+  organizationId  String?   // Current/Active Workspace ID
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  activeOrganization    Organization?      @relation("ActiveOrganization", fields: [organizationId], references: [id])
+  memberships           Membership[]
+  auditLogs             AuditLog[]         @relation("AuditActor")
+  assignedConversations Conversation[]     @relation("AssignedAgent")
+  conversationNotes     ConversationNote[]
+
+  @@map("users")
+}
+
+model Membership {
+  id             String   @id @default(uuid())
+  userId         String
+  organizationId String
+  role           Role     @default(MEMBER)
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  user         User         @relation(fields: [userId], references: [id])
+  organization Organization @relation(fields: [organizationId], references: [id])
+
+  @@unique([userId, organizationId])
+  @@map("memberships")
+}
+
+// ─────────────────────────────────────────────
+// API Keys
+// ─────────────────────────────────────────────
+model ApiKey {
+  id             String    @id @default(uuid())
+  name           String
+  keyHash        String    @unique
+  keyPrefix      String    // First 8 chars for identification (not secret)
+  permissions    String[]  @default([])
+  organizationId String
+  isActive       Boolean   @default(true)
+  allowedIps     String[]  @default([])
+  expiresAt      DateTime?
+  lastUsedAt     DateTime?
+  revokedAt      DateTime?
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  organization Organization @relation(fields: [organizationId], references: [id])
+
+  @@map("api_keys")
+}
+
+// ─────────────────────────────────────────────
+// WhatsApp Configuration (per org)
+// ─────────────────────────────────────────────
+model WhatsappConfig {
+  id              String   @id @default(uuid())
+  organizationId  String   @unique
+  accessToken     String
+  phoneNumberId   String
+  appId           String?
+  appSecret       String?
+  verifyToken     String?
+  wabaId          String?
+  webhookSecret   String?
+  displayName     String?
+  recipientPhone  String?
+  adminNumber     String?
+  isActive        Boolean  @default(true)
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  organization Organization @relation(fields: [organizationId], references: [id])
+
+  @@map("whatsapp_configs")
+}
+
+// ─────────────────────────────────────────────
+// Contacts
+// ─────────────────────────────────────────────
+model Contact {
+  id             String   @id @default(uuid())
+  organizationId String
+  phone          String
+  name           String?
+  email          String?
+  tags           String[]  @default([])
+  variables      Json?
+  isOptedOut     Boolean   @default(false)
+  isDnd          Boolean   @default(false)
+  optInSource    String?
+  optInAt        DateTime?
+  lastInboundAt  DateTime?
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  organization     Organization      @relation(fields: [organizationId], references: [id])
+  messages         Message[]
+  conversations    Conversation[]
+  campaignContacts CampaignContact[]
+
+  @@unique([organizationId, phone])
+  @@map("contacts")
+}
+
+// ─────────────────────────────────────────────
+// Campaigns
+// ─────────────────────────────────────────────
+model Campaign {
+  id             String         @id @default(uuid())
+  organizationId       String
+  channelId            String?
+  segmentId            String?
+  name                 String
+  templateName         String
+  language             String         @default("en_US")
+  templateParams       Json?
+  mediaHeaderUrl       String?
+  abVariant            Json?
+  retargetOfCampaignId String?
+  status               CampaignStatus @default(DRAFT)
+  scheduledAt    DateTime?
+  startedAt      DateTime?
+  completedAt    DateTime?
+  totalContacts  Int            @default(0)
+  sentCount      Int            @default(0)
+  failedCount    Int            @default(0)
+  createdAt      DateTime       @default(now())
+  updatedAt      DateTime       @updatedAt
+
+  organization     Organization      @relation(fields: [organizationId], references: [id])
+  channel          Channel?          @relation(fields: [channelId], references: [id])
+  campaignContacts CampaignContact[]
+
+  @@index([organizationId, createdAt])
+
+  @@map("campaigns")
+}
+
+model CampaignContact {
+  id         String        @id @default(uuid())
+  campaignId String
+  contactId  String
+  status     MessageStatus @default(QUEUED)
+  sentAt     DateTime?
+  errorMsg   String?
+
+  campaign Campaign @relation(fields: [campaignId], references: [id])
+  contact  Contact  @relation(fields: [contactId], references: [id])
+
+  @@unique([campaignId, contactId])
+  @@index([campaignId, status])
+
+  @@map("campaign_contacts")
+}
+
+// ─────────────────────────────────────────────
+// Messages
+// ─────────────────────────────────────────────
+model Message {
+  id             String        @id @default(uuid())
+  organizationId String
+  channelId      String?
+  conversationId String?
+  contactId      String?
+  waMessageId    String?       @unique
+  to             String?       // Destination phone number
+  direction      Direction
+  senderType     SenderType?
+  templateName   String?       // If template message
+  language       String?       // If template message
+  content        Json
+  status         MessageStatus @default(QUEUED)
+  scheduledAt    DateTime?     // For scheduled messages
+  sentAt         DateTime?
+  deliveredAt    DateTime?
+  readAt         DateTime?
+  failedAt       DateTime?
+  errorMsg       String?
+  campaignId     String?
+  createdAt      DateTime      @default(now())
+  updatedAt      DateTime      @updatedAt
+
+  organization Organization  @relation(fields: [organizationId], references: [id])
+  channel      Channel?      @relation(fields: [channelId], references: [id])
+  conversation Conversation? @relation(fields: [conversationId], references: [id])
+  contact      Contact?      @relation(fields: [contactId], references: [id])
+
+  // Query patterns: org timeline, per-contact chat, campaign counts, scheduler polling
+  @@index([organizationId, createdAt])
+  @@index([organizationId, contactId, createdAt])
+  @@index([conversationId, createdAt])
+  @@index([campaignId, status])
+  @@index([status, scheduledAt])
+
+  @@map("messages")
+}
+
+// ─────────────────────────────────────────────
+// Billing & Subscription
+// ─────────────────────────────────────────────
+model PricingPlan {
+  id             String   @id @default(uuid())
+  name           String   @unique // e.g., "Starter", "Growth"
+  price          Float    @default(0)
+  currency       String   @default("INR")
+  interval       String   @default("month") // month, year
+  messageLimit     Int      @default(1000)
+  maxChannels      Int      @default(2)
+  maxLinkedDevices Int      @default(1)
+  botRepliesLimit  Int      @default(500)
+  toolCallsLimit   Int      @default(200)
+  features         String[] @default([])
+  razorpayPlanId String?  // If using Razorpay Subscriptions
+  isActive       Boolean  @default(true)
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  billings       Billing[]
+
+  @@map("pricing_plans")
+}
+
+model Billing {
+  id             String        @id @default(uuid())
+  organizationId String        @unique
+  planId         String?
+  razorpaySubId  String?       // Subscription ID
+  razorpayCustId String?       // Customer ID
+  status         String        @default("active") // active, past_due, canceled
+  currentPeriodStart DateTime?
+  currentPeriodEnd   DateTime?
+  messagesUsed   Int           @default(0)
+  createdAt      DateTime      @default(now())
+  updatedAt      DateTime      @updatedAt
+
+  organization   Organization @relation(fields: [organizationId], references: [id])
+  pricingPlan    PricingPlan? @relation(fields: [planId], references: [id])
+  transactions   Transaction[]
+
+  @@map("billing")
+}
+
+model Transaction {
+  id                String   @id @default(uuid())
+  billingId         String
+  razorpayOrderId   String?  @unique
+  razorpayPaymentId String?  @unique
+  razorpaySignature String?
+  amount            Float
+  currency          String   @default("INR")
+  status            String   // created, paid, failed
+  type              String   @default("subscription") // subscription, topup
+  createdAt         DateTime @default(now())
+
+  billing           Billing @relation(fields: [billingId], references: [id])
+
+  @@map("transactions")
+}
+
+// ─────────────────────────────────────────────
+// Chatbot Config
+// ─────────────────────────────────────────────
+model ChatbotConfig {
+  id             String   @id @default(uuid())
+  organizationId String   @unique
+  isEnabled      Boolean  @default(false)
+  provider       String   @default("openai")
+  modelName      String   @default("gpt-4o-mini")
+  apiKey         String?
+  systemPrompt   String?
+  rules          Json?
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  organization Organization @relation(fields: [organizationId], references: [id])
+
+  @@map("chatbot_configs")
+}
+
+// ─────────────────────────────────────────────
+// WhatsApp Templates
+// ─────────────────────────────────────────────
+model WhatsappTemplate {
+  id             String   @id @default(uuid())
+  organizationId String
+  name           String
+  language       String
+  category       String?
+  status         String
+  components     Json?
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  @@unique([organizationId, name, language])
+  @@map("whatsapp_templates")
+}
+
+// ─────────────────────────────────────────────
+// Enums
+// ─────────────────────────────────────────────
+enum Role {
+  OWNER
+  ADMIN
+  MANAGER
+  AGENT
+  MEMBER
+}
+
+enum ChannelType {
+  CLOUD_API
+  LINKED_DEVICE
+}
+
+enum ChannelStatus {
+  PENDING
+  QR_REQUIRED
+  CONNECTED
+  DISCONNECTED
+  LOGGED_OUT
+  BANNED
+  DISABLED
+}
+
+enum ConversationStatus {
+  OPEN
+  PENDING
+  RESOLVED
+}
+
+enum SenderType {
+  CONTACT
+  AGENT
+  BOT
+  PHONE
+}
+
+enum CampaignStatus {
+  DRAFT
+  SCHEDULED
+  RUNNING
+  COMPLETED
+  PAUSED
+  FAILED
+}
+
+enum MessageStatus {
+  QUEUED
+  SENT
+  DELIVERED
+  READ
+  FAILED
+  SCHEDULED
+}
+
+// ─────────────────────────────────────────────
+// System Settings (Global platform config)
+// ─────────────────────────────────────────────
+model SystemSettings {
+  id                    String   @id @default("GLOBAL")
+  platformName          String   @default("WAutomator")
+  supportEmail          String   @default("support@wautomator.io")
+  isMaintenanceMode     Boolean  @default(false)
+  allowNewRegistrations Boolean  @default(true)
+  defaultMessageLimit   Int      @default(1000)
+  currency              String   @default("INR")
+  timezone              String   @default("Asia/Kolkata")
+  razorpayKeyId         String?
+  razorpayKeySecret     String?
+  razorpayWebhookSecret String?
+
+  // Security & Auth
+  jwtExpiry             String   @default("24h")
+  sessionLimit          Int      @default(5)
+  enforceTwoFactor      Boolean  @default(false)
+
+  // System Alerts
+  smtpHost              String?
+  smtpPort              Int?     @default(587)
+  smtpUser              String?
+  smtpPass              String?
+  smtpFrom              String?
+  slackWebhookUrl       String?
+
+  // Safety & Privacy
+  dataRetentionDays     Int      @default(90)
+  enableDndScrubbing    Boolean  @default(true)
+  optOutKeywords        String[] @default(["STOP", "UNSUBSCRIBE"])
+
+  updatedAt             DateTime @updatedAt
+
+  @@map("system_settings")
+}
+
+model Invitation {
+  id             String   @id @default(uuid())
+  organizationId String?
+  email          String
+  name           String?
+  role           Role     @default(AGENT)
+  token          String   @unique
+  status         String   @default("PENDING")
+  expiresAt      DateTime
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  organization Organization? @relation(fields: [organizationId], references: [id])
+
+  @@index([email])
+  @@index([organizationId])
+  @@map("invitations")
+}
+
+model AuditLog {
+  id             String        @id @default(uuid())
+  actorId        String?
+  organizationId String?
+  action         String
+  entityType     String
+  entityId       String?
+  before         Json?
+  after          Json?
+  ipAddress      String?
+  userAgent      String?
+  createdAt      DateTime      @default(now())
+
+  actor        User?         @relation("AuditActor", fields: [actorId], references: [id])
+  organization Organization? @relation(fields: [organizationId], references: [id])
+
+  @@index([actorId])
+  @@index([organizationId])
+  @@index([entityType, entityId])
+  @@index([createdAt])
+  @@map("audit_logs")
+}
+
+enum Direction {
+  INBOUND
+  OUTBOUND
+}
+
+// ─────────────────────────────────────────────
+// Channels (Multi-number per organization)
+// ─────────────────────────────────────────────
+model Channel {
+  id               String        @id @default(uuid())
+  organizationId   String
+  type             ChannelType
+  name             String
+  phone            String?
+  status           ChannelStatus @default(PENDING)
+  statusReason     String?
+
+  // Cloud API fields
+  phoneNumberId    String?       @unique
+  wabaId           String?
+  accessTokenEnc   String?
+  webhookSecretEnc String?
+  verifyToken      String?
+  appSecretEnc     String?
+  adminNumber      String?
+
+  // Linked device fields (Phase 2)
+  riskAcceptedAt   DateTime?
+  riskAcceptedBy   String?
+  lastConnectedAt  DateTime?
+
+  // Bot settings (Phase 3)
+  botEnabled       Boolean       @default(false)
+  botId            String?
+
+  createdAt        DateTime      @default(now())
+  updatedAt        DateTime      @updatedAt
+
+  organization     Organization         @relation(fields: [organizationId], references: [id])
+  bot              Bot?                 @relation(fields: [botId], references: [id])
+  session          LinkedDeviceSession?
+  conversations    Conversation[]
+  messages         Message[]
+  campaigns        Campaign[]
+
+  @@index([organizationId])
+  @@map("channels")
+}
+
+// ─────────────────────────────────────────────
+// Linked Device Session (Encrypted Baileys state)
+// ─────────────────────────────────────────────
+model LinkedDeviceSession {
+  channelId String   @id
+  credsEnc  String
+  keysEnc   Json
+  updatedAt DateTime @updatedAt
+
+  channel   Channel  @relation(fields: [channelId], references: [id], onDelete: Cascade)
+
+  @@map("linked_device_sessions")
+}
+
+// ─────────────────────────────────────────────
+// Conversations (Team Inbox threads)
+// ─────────────────────────────────────────────
+model Conversation {
+  id             String             @id @default(uuid())
+  organizationId String
+  channelId      String
+  contactId      String
+  status         ConversationStatus @default(OPEN)
+  assignedToId   String?
+  botPaused      Boolean            @default(false)
+  lastInboundAt  DateTime?
+  lastMessageAt  DateTime?
+  unreadCount    Int                @default(0)
+  labels         String[]           @default([])
+  createdAt      DateTime           @default(now())
+  updatedAt      DateTime           @updatedAt
+
+  organization Organization       @relation(fields: [organizationId], references: [id])
+  channel      Channel            @relation(fields: [channelId], references: [id])
+  contact      Contact            @relation(fields: [contactId], references: [id])
+  assignedTo     User?              @relation("AssignedAgent", fields: [assignedToId], references: [id])
+  messages       Message[]
+  notes          ConversationNote[]
+  pendingActions PendingAction[]
+  flowSession    FlowSession?
+
+  @@unique([channelId, contactId])
+  @@index([organizationId, status, lastMessageAt])
+  @@index([assignedToId])
+  @@map("conversations")
+}
+
+model ConversationNote {
+  id             String   @id @default(uuid())
+  conversationId String
+  authorId       String
+  content        String
+  createdAt      DateTime @default(now())
+
+  conversation Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  author       User         @relation(fields: [authorId], references: [id])
+
+  @@index([conversationId, createdAt])
+  @@map("conversation_notes")
+}
+
+model CannedReply {
+  id             String   @id @default(uuid())
+  organizationId String
+  shortcut       String
+  title          String
+  content        String
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  organization Organization @relation(fields: [organizationId], references: [id])
+
+  @@unique([organizationId, shortcut])
+  @@map("canned_replies")
+}
+
+// ─────────────────────────────────────────────
+// Per-Channel Bots & Tool Calling (Phase 3)
+// ─────────────────────────────────────────────
+model Bot {
+  id             String   @id @default(uuid())
+  organizationId String
+  name           String
+  mode           String   @default("AI") // AI | FLOW | HYBRID
+  provider       String   @default("openai")
+  modelName      String   @default("gpt-4o-mini")
+  apiKeyEnc      String?
+  systemPrompt   String?
+  rules          Json?    // [{ trigger, response }]
+  settings       Json?    // businessHours, handoffKeywords, maxBotTurns, fallbackText, debounceMs
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  organization Organization @relation(fields: [organizationId], references: [id])
+  tools        BotTool[]
+  channels     Channel[]
+
+  @@index([organizationId])
+  @@map("bots")
+}
+
+model BotTool {
+  id                   String  @id @default(uuid())
+  botId                String
+  name                 String
+  description          String
+  parametersSchema     Json
+  method               String  @default("POST")
+  url                  String
+  headersEnc           String?
+  bodyTemplate         Json?
+  authType             String  @default("NONE") // NONE | BEARER | HEADER | HMAC
+  signingSecretEnc     String?
+  timeoutMs            Int     @default(10000)
+  requiresConfirmation Boolean @default(false)
+  responsePath         String?
+  isEnabled            Boolean @default(true)
+
+  bot        Bot             @relation(fields: [botId], references: [id], onDelete: Cascade)
+  executions ToolExecution[]
+
+  @@unique([botId, name])
+  @@map("bot_tools")
+}
+
+model ToolExecution {
+  id              String   @id @default(uuid())
+  organizationId  String
+  toolId          String
+  conversationId  String
+  toolCallId      String
+  status          String   // PENDING_CONFIRMATION | SUCCESS | ERROR | TIMEOUT | BLOCKED
+  argsRedacted    Json?
+  httpStatus      Int?
+  latencyMs       Int?
+  responseSnippet String?
+  createdAt       DateTime @default(now())
+
+  organization Organization @relation(fields: [organizationId], references: [id])
+  tool         BotTool      @relation(fields: [toolId], references: [id], onDelete: Cascade)
+
+  @@unique([conversationId, toolCallId])
+  @@index([organizationId, createdAt])
+  @@map("tool_executions")
+}
+
+model PendingAction {
+  id             String   @id @default(uuid())
+  conversationId String
+  toolId         String
+  toolName       String
+  toolCallId     String
+  arguments      Json
+  summary        String
+  expiresAt      DateTime
+  createdAt      DateTime @default(now())
+
+  conversation Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+
+  @@index([conversationId, expiresAt])
+  @@map("pending_actions")
+}
+
+// ─────────────────────────────────────────────
+// No-Code Flow Builder & Automations (Phase 4)
+// ─────────────────────────────────────────────
+model Flow {
+  id              String   @id @default(uuid())
+  organizationId  String
+  name            String
+  triggerType     String   @default("KEYWORD") // KEYWORD | FIRST_MESSAGE | MANUAL
+  triggerKeywords String[] @default([])
+  nodes           Json     @default("[]")
+  edges           Json     @default("[]")
+  isActive        Boolean  @default(true)
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  organization Organization  @relation(fields: [organizationId], references: [id])
+  sessions     FlowSession[]
+
+  @@index([organizationId, isActive])
+  @@map("flows")
+}
+
+model FlowSession {
+  id              String   @id @default(uuid())
+  conversationId  String   @unique
+  flowId          String
+  currentNodeId   String
+  waitingForInput Boolean  @default(false)
+  saveField       String?
+  variables       Json?    @default("{}")
+  updatedAt       DateTime @updatedAt
+
+  conversation Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  flow         Flow         @relation(fields: [flowId], references: [id], onDelete: Cascade)
+
+  @@map("flow_sessions")
+}
+
+model AutomationConfig {
+  id               String   @id @default(uuid())
+  organizationId   String   @unique
+  welcomeEnabled   Boolean  @default(false)
+  welcomeMessage   String?
+  awayEnabled      Boolean  @default(false)
+  awayMessage      String?
+  businessHours    Json?    // { timezone, start: "09:00", end: "18:00", days: [1,2,3,4,5] }
+  autoResolveHours Int?
+  csatEnabled      Boolean  @default(false)
+  csatMessage      String?
+  slaMinutes       Int?
+  updatedAt        DateTime @updatedAt
+
+  organization Organization @relation(fields: [organizationId], references: [id])
+
+  @@map("automation_configs")
+}
+
+// ─────────────────────────────────────────────
+// Contact Segments (Phase 5)
+// ─────────────────────────────────────────────
+model Segment {
+  id             String   @id @default(uuid())
+  organizationId String
+  name           String
+  filters        Json     // { tags?: string[], lastActiveDays?: number, optInSource?: string }
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  organization Organization @relation(fields: [organizationId], references: [id])
+
+  @@index([organizationId])
+  @@map("segments")
+}
