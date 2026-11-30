@@ -94,7 +94,28 @@ async function bootstrap() {
         .catch(() => {});
     }
 
+    logger.info(
+      { channelId, messageId, waMessageId: result.waMessageId },
+      'Linked outbound job sent',
+    );
     return result;
+  });
+
+  outboundQueue.on('failed', async (job, err) => {
+    const { channelId, messageId } = job.data || {};
+    logger.error(
+      { jobId: job.id, channelId, messageId, err: err.message },
+      'Linked outbound job failed',
+    );
+    const maxAttempts = job.opts?.attempts ?? 1;
+    if (messageId && job.attemptsMade >= maxAttempts) {
+      await prisma.message
+        .update({
+          where: { id: messageId },
+          data: { status: 'FAILED', errorMsg: err.message },
+        })
+        .catch(() => {});
+    }
   });
 
   // Restore all previously CONNECTED linked channels on startup

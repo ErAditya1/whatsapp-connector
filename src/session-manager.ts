@@ -169,7 +169,7 @@ export class SessionManager {
 
       for (const m of messages) {
         const remoteJid = m.key?.remoteJid;
-        if (!remoteJid) continue;
+        if (!remoteJid || !m.message) continue;
 
         // Ignore groups, status broadcasts, newsletters
         if (
@@ -180,7 +180,22 @@ export class SessionManager {
           continue;
         }
 
-        const phone = remoteJid.split('@')[0];
+        // Ignore internal WhatsApp protocol/sync/key-distribution messages
+        if (
+          m.message.protocolMessage ||
+          m.message.senderKeyDistributionMessage
+        ) {
+          continue;
+        }
+
+        // Baileys v6.7+ uses @lid JIDs alongside senderPn / remoteJidAlt
+        const keyAny = m.key as { senderPn?: string; remoteJidAlt?: string };
+        const resolvedJid =
+          remoteJid.endsWith('@lid') && (keyAny.senderPn || keyAny.remoteJidAlt)
+            ? (keyAny.senderPn || keyAny.remoteJidAlt)!
+            : remoteJid;
+
+        const phone = resolvedJid.split('@')[0];
         const waMessageId = m.key?.id || `baileys-${Date.now()}-${Math.random()}`;
         const fromMe = Boolean(m.key?.fromMe);
         const textBody =
