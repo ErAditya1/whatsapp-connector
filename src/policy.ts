@@ -13,7 +13,11 @@ export class GatewayPolicy {
     private readonly prisma: PrismaClient,
   ) {}
 
-  async assertCanSend(channelId: string, toPhone: string): Promise<void> {
+  async assertCanSend(
+    channelId: string,
+    toPhone: string,
+    kind?: 'team_alert',
+  ): Promise<void> {
     const channel = await this.prisma.channel.findUnique({
       where: { id: channelId },
       select: { id: true, organizationId: true, type: true, status: true },
@@ -39,16 +43,44 @@ export class GatewayPolicy {
       select: { id: true, isOptedOut: true, lastInboundAt: true },
     });
 
-    if (!contact || !contact.lastInboundAt) {
-      throw new Error('GATEWAY_POLICY_DENIED: First-contact / cold outreach is blocked on linked devices');
-    }
-    if (contact.isOptedOut) {
+    if (contact?.isOptedOut) {
       throw new Error('GATEWAY_POLICY_DENIED: Contact has opted out');
     }
 
-    const diffMs = Date.now() - new Date(contact.lastInboundAt).getTime();
-    if (diffMs > 24 * 60 * 60 * 1000) {
-      throw new Error('GATEWAY_POLICY_DENIED: 24h reactive window expired on linked device');
+    const windowOpen =
+      Boolean(contact?.lastInboundAt) &&
+      Date.now() - new Date(contact!.lastInboundAt!).getTime() <= 24 * 60 * 60 * 1000;
+
+    if (!windowOpen) {
+      // Only exception: an internal team alert to a recipient who verified with "JOIN <code>".
+      // Re-checked here against the DB so an API bug cannot turn this into cold outreach.
+      const verified =
+        kind === 'team_alert'
+          ? await this.prisma.alertRecipient.findFirst({
+              where: {
+                organizationId: channel.organizationId,
+                phone: normalized,
+                isActive: true,
+                verifiedAt: { not: null },
+              },
+              select: { id: true },
+            })
+          : null;
+      if (!verified) {
+        throw new Error(
+          !contact?.lastInboundAt
+            ? 'GATEWAY_POLICY_DENIED: First-contact / cold outreach is blocked on linked devices'
+            : 'GATEWAY_POLICY_DENIED: 24h reactive window expired on linked device',
+        );
+      }
+      const dayKey = `gw:alert:${channel.organizationId}:${normalized}:${new Date().toISOString().slice(0, 10)}`;
+      const alerts = await this.redis.incr(dayKey);
+      if (alerts === 1) await this.redis.expire(dayKey, 86400 + 3600);
+      if (alerts > config.alertsPerRecipientPerDay) {
+        throw new Error(
+          `GATEWAY_POLICY_DENIED: Team alert limit (${config.alertsPerRecipientPerDay}/day) reached for this recipient`,
+        );
+      }
     }
 
     // 2. Hard per-channel rate limits (20/min, 600/day)

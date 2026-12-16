@@ -47,8 +47,11 @@ async function bootstrap() {
 
     switch (action) {
       case 'connect':
-      case 'reconnect':
         await sessionManager.connect(channelId);
+        return { ok: true };
+      case 'reconnect':
+        // User asked for a new QR: replace a socket whose QR codes may have expired.
+        await sessionManager.connect(channelId, { force: true });
         return { ok: true };
       case 'pairing_code':
         if (!phone) throw new Error('Phone required for pairing_code');
@@ -64,7 +67,7 @@ async function bootstrap() {
 
   // Outbound message sending via linked device
   outboundQueue.process(async (job) => {
-    const { channelId, to, text, mediaType, mediaUrl, caption, messageId } =
+    const { channelId, to, text, mediaType, mediaUrl, caption, messageId, kind } =
       job.data;
     logger.info({ channelId, messageId }, 'Processing linked outbound job');
 
@@ -78,7 +81,12 @@ async function bootstrap() {
         caption,
       );
     } else {
-      result = await sessionManager.sendText(channelId, to, text);
+      result = await sessionManager.sendText(
+        channelId,
+        to,
+        text,
+        kind === 'team_alert' ? 'team_alert' : undefined,
+      );
     }
 
     if (messageId && result.waMessageId) {
@@ -173,6 +181,15 @@ async function bootstrap() {
 
   process.on('SIGINT', () => shutdown('SIGINT'));
   process.on('SIGTERM', () => shutdown('SIGTERM'));
+
+  // Baileys fires background work (retry receipts, session asserts) whose rejections are not
+  // awaited anywhere. One bad-request from WhatsApp must not take every channel down.
+  process.on('unhandledRejection', (reason: any) => {
+    logger.warn(
+      { err: reason?.message || String(reason), status: reason?.output?.statusCode },
+      'Unhandled rejection in gateway (ignored)',
+    );
+  });
 
   logger.info({ workerId: config.workerId }, 'WAutomator Linked Device Gateway started');
 }

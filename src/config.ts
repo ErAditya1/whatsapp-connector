@@ -25,4 +25,6 @@ export const config = {
   leaseRenewMs: 10_000,
   rateLimitPerMinute: Number(process.env.LINKED_RATE_LIMIT_MIN || 20),
   rateLimitPerDay: Number(process.env.LINKED_RATE_LIMIT_DAY || 600),
+  /** Team alerts outside the 24h window, per verified recipient per day. */
+  alertsPerRecipientPerDay: Number(process.env.LINKED_ALERTS_PER_RECIPIENT_DAY || 30),
 };

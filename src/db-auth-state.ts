@@ -12,6 +12,7 @@ import { CryptoHelper } from './crypto';
  * Custom Baileys AuthState persisted in PostgreSQL (`LinkedDeviceSession`)
  * with AES-256-GCM encryption at rest. No session files on disk.
  */
+
 export async function useDbAuthState(
   prisma: PrismaClient,
   crypto: CryptoHelper,
@@ -38,7 +39,7 @@ export async function useDbAuthState(
   let persistChain: Promise<void> = Promise.resolve();
   const persist = () => {
     persistChain = persistChain
-      .catch(() => {})
+      .catch(() => { })
       .then(async () => {
         const credsEnc = crypto.encrypt(JSON.stringify(creds, BufferJSON.replacer));
         await prisma.linkedDeviceSession.upsert({
@@ -94,7 +95,7 @@ export async function useDbAuthState(
       keysMap = {};
       await prisma.linkedDeviceSession
         .delete({ where: { channelId } })
-        .catch(() => {});
+        .catch(() => { });
     },
   };
 }

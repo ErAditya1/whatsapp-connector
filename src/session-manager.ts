@@ -1,6 +1,7 @@
 import makeWASocket, {
   DisconnectReason,
   WASocket,
+  downloadMediaMessage,
   fetchLatestBaileysVersion,
   makeCacheableSignalKeyStore,
 } from '@whiskeysockets/baileys';
@@ -14,6 +15,7 @@ import { CryptoHelper } from './crypto';
 import { RedisLeaseManager } from './lease';
 import { useDbAuthState } from './db-auth-state';
 import { GatewayPolicy } from './policy';
+import { MAX_MEDIA_BYTES, buildMediaPayload, detectMedia } from './media';
 
 export class SessionManager {
   private readonly logger = pino({ level: process.env.LOG_LEVEL || 'info' });
@@ -21,6 +23,8 @@ export class SessionManager {
   private readonly retryAttempts = new Map<string, number>();
   private readonly reconnectTimers = new Map<string, NodeJS.Timeout>();
   private readonly intentionallyClosing = new Set<string>();
+  /** Channels whose socket reached connection === 'open'. */
+  private readonly openChannels = new Set<string>();
   private readonly sentMessageCache = new Map<string, { conversation: string }>();
   private readonly msgRetryStore = new Map<string, unknown>();
   private readonly msgRetryCounterCache = {
@@ -63,10 +67,33 @@ export class SessionManager {
     );
   }
 
-  async connect(channelId: string): Promise<void> {
+  /**
+   * Opens (or re-opens) the WhatsApp socket for a linked channel.
+   * `force` (user pressed "QR / Reconnect") replaces a socket that is not connected yet, e.g. one
+   * whose QR codes expired; a connected socket is never torn down by it.
+   */
+  async connect(
+    channelId: string,
+    opts: { force?: boolean; leaseAttempt?: number } = {},
+  ): Promise<void> {
     if (this.sessions.has(channelId)) {
-      this.logger.info({ channelId }, 'Session already active in this worker');
-      return;
+      if (!opts.force || this.openChannels.has(channelId)) {
+        this.logger.info({ channelId }, 'Session already active in this worker');
+        return;
+      }
+      this.logger.info({ channelId }, 'Replacing unconnected session to issue a fresh QR');
+      const timer = this.reconnectTimers.get(channelId);
+      if (timer) {
+        clearTimeout(timer);
+        this.reconnectTimers.delete(channelId);
+      }
+      const stale = this.sessions.get(channelId);
+      this.sessions.delete(channelId); // its close event is ignored as stale (see below)
+      try {
+        stale?.end(undefined);
+      } catch {
+        /* already closed */
+      }
     }
 
     const channel = await this.prisma.channel.findUnique({
@@ -83,7 +110,24 @@ export class SessionManager {
 
     const acquired = await this.leaseManager.acquire(channelId);
     if (!acquired) {
-      this.logger.warn({ channelId }, 'Could not acquire Redis lease; owned by another worker');
+      // After a restart the old worker's lease lives on until its TTL ends. Try again once it
+      // has expired; if another worker still holds it, that worker keeps the session.
+      const attempt = opts.leaseAttempt ?? 0;
+      if (attempt < 3 && !this.reconnectTimers.has(channelId)) {
+        this.logger.warn(
+          { channelId, attempt },
+          'Could not acquire Redis lease; retrying after it expires',
+        );
+        const timer = setTimeout(() => {
+          this.reconnectTimers.delete(channelId);
+          this.connect(channelId, { leaseAttempt: attempt + 1 }).catch((err) =>
+            this.logger.error({ channelId, err: err?.message }, 'Lease retry failed'),
+          );
+        }, config.leaseTtlMs + 2_000);
+        this.reconnectTimers.set(channelId, timer);
+      } else {
+        this.logger.warn({ channelId }, 'Could not acquire Redis lease; owned by another worker');
+      }
       return;
     }
 
@@ -98,7 +142,8 @@ export class SessionManager {
       version: [2, 3000, 1015901307] as [number, number, number],
     }));
 
-    const baileysLogger = pino({ level: 'silent' }) as any;
+    // BAILEYS_LOG_LEVEL=warn shows decrypt and sync problems; silent by default (noisy).
+    const baileysLogger = pino({ level: process.env.BAILEYS_LOG_LEVEL || 'silent' }) as any;
     const sock = makeWASocket({
       version,
       auth: {
@@ -109,6 +154,9 @@ export class SessionManager {
       printQRInTerminal: false,
       browser: ['WAutomator', 'Chrome', '120.0.0'],
       syncFullHistory: false,
+      // Old chats are never imported. With history sync on, Baileys holds back every event until
+      // the app-state sync finishes; if that sync times out, no message ever reaches us.
+      shouldSyncHistoryMessage: () => false,
       markOnlineOnConnect: false,
       msgRetryCounterCache: this.msgRetryCounterCache,
       getMessage: async (key) => {
@@ -157,6 +205,7 @@ export class SessionManager {
       }
 
       if (connection === 'open') {
+        this.openChannels.add(channelId);
         this.retryAttempts.set(channelId, 0);
         const rawPhone = sock.user?.id?.split(':')[0]?.split('@')[0] || null;
         await this.prisma.channel.update({
@@ -174,11 +223,17 @@ export class SessionManager {
           status: 'CONNECTED',
           phone: rawPhone,
         });
-        this.logger.info({ channelId, phone: rawPhone }, 'Linked device connected');
+        this.logger.info(
+          { channelId, phone: rawPhone ? `****${rawPhone.slice(-4)}` : undefined },
+          'Linked device connected',
+        );
       }
 
       if (connection === 'close') {
+        // A socket replaced by a forced reconnect must not touch the new one's state.
+        if (this.sessions.get(channelId) !== sock) return;
         this.sessions.delete(channelId);
+        this.openChannels.delete(channelId);
         if (this.intentionallyClosing.has(channelId)) {
           return;
         }
@@ -198,6 +253,8 @@ export class SessionManager {
     });
 
     sock.ev.on('messages.upsert', async ({ messages, type }) => {
+      // Counts only (no numbers or text): helps see whether WhatsApp delivers anything at all.
+      this.logger.info({ channelId, type, count: messages.length }, 'messages.upsert');
       // Only trigger inbound pipeline on live 'notify' messages (never 'append' history sync)
       if (type !== 'notify') return;
 
@@ -230,14 +287,42 @@ export class SessionManager {
             : remoteJid;
 
         const phone = resolvedJid.split('@')[0];
+        if (remoteJid.endsWith('@lid') && resolvedJid !== remoteJid) {
+          // Replies to a LID-addressed chat must go to the LID; sending to the phone JID fails.
+          await this.redis
+            .hset(this.lidMapKey(channelId), phone, remoteJid)
+            .catch((err) => this.logger.warn({ channelId, err: String(err) }, 'Could not store LID mapping'));
+        }
         const waMessageId = m.key?.id || `baileys-${Date.now()}-${Math.random()}`;
         const fromMe = Boolean(m.key?.fromMe);
+        const mediaInfo = detectMedia(m.message);
         const textBody =
           m.message?.conversation ||
           m.message?.extendedTextMessage?.text ||
-          m.message?.imageMessage?.caption ||
-          m.message?.videoMessage?.caption ||
+          mediaInfo?.caption ||
           '';
+        // Photos, voice notes, documents: download now (the link expires) and hand the file to
+        // the API, which stores it. Failures still deliver the message, with the reason.
+        const media = mediaInfo
+          ? await buildMediaPayload(
+              mediaInfo,
+              () =>
+                downloadMediaMessage(
+                  m,
+                  'buffer',
+                  { options: { timeout: 30_000, maxContentLength: MAX_MEDIA_BYTES } },
+                  {
+                    logger: this.logger as any,
+                    reuploadRequest: sock.updateMediaMessage,
+                  },
+                ) as Promise<Buffer>,
+            )
+          : undefined;
+        if (media?.error) {
+          this.logger.warn({ channelId, kind: media.kind }, media.error);
+        }
+        // The raw message is stored for debugging; drop thumbnails and keys, never the file.
+        const rawForApi = mediaInfo ? { key: m.key, messageTimestamp: m.messageTimestamp, pushName: m.pushName } : m;
 
         await this.inboundQueue.add(
           'linked_incoming_message',
@@ -250,7 +335,8 @@ export class SessionManager {
             waMessageId,
             fromMe,
             text: textBody,
-            raw: m,
+            raw: rawForApi,
+            ...(media ? { media } : {}),
           },
           {
             attempts: 3,
@@ -402,17 +488,32 @@ export class SessionManager {
     return code;
   }
 
-  async sendText(channelId: string, toPhone: string, text: string): Promise<{ waMessageId?: string }> {
+  private lidMapKey(channelId: string): string {
+    return `gateway:lidmap:${channelId}`;
+  }
+
+  /** The LID the contact last wrote from, if WhatsApp addressed them by LID; else their phone JID. */
+  private async resolveJid(channelId: string, toPhone: string): Promise<string> {
+    const cleanPhone = toPhone.replace(/\D/g, '');
+    const lid = await this.redis.hget(this.lidMapKey(channelId), cleanPhone).catch(() => null);
+    return lid || `${cleanPhone}@s.whatsapp.net`;
+  }
+
+  async sendText(
+    channelId: string,
+    toPhone: string,
+    text: string,
+    kind?: 'team_alert',
+  ): Promise<{ waMessageId?: string }> {
     // Layer 3 policy check inside gateway
-    await this.policy.assertCanSend(channelId, toPhone);
+    await this.policy.assertCanSend(channelId, toPhone, kind);
 
     const sock = this.sessions.get(channelId);
     if (!sock) {
       throw new Error(`Channel ${channelId} socket is not connected`);
     }
 
-    const cleanPhone = toPhone.replace(/\D/g, '');
-    const jid = `${cleanPhone}@s.whatsapp.net`;
+    const jid = await this.resolveJid(channelId, toPhone);
     const sent = await sock.sendMessage(jid, { text });
     if (sent?.key?.id) {
       if (this.sentMessageCache.size > 500) this.sentMessageCache.clear();
@@ -435,8 +536,7 @@ export class SessionManager {
       throw new Error(`Channel ${channelId} socket is not connected`);
     }
 
-    const cleanPhone = toPhone.replace(/\D/g, '');
-    const jid = `${cleanPhone}@s.whatsapp.net`;
+    const jid = await this.resolveJid(channelId, toPhone);
     const payload: any =
       mediaType === 'audio'
         ? { audio: { url: mediaUrl }, ptt: false }
