@@ -26,5 +26,7 @@ export const config = {
   rateLimitPerMinute: Number(process.env.LINKED_RATE_LIMIT_MIN || 20),
   rateLimitPerDay: Number(process.env.LINKED_RATE_LIMIT_DAY || 600),
   /** Team alerts outside the 24h window, per verified recipient per day. */
+  /** INBOUND_MEDIA_ENABLED=false (shared api/.env): do not download files customers send. */
+  inboundMediaEnabled: String(process.env.INBOUND_MEDIA_ENABLED ?? 'true').trim().toLowerCase() !== 'false',
   alertsPerRecipientPerDay: Number(process.env.LINKED_ALERTS_PER_RECIPIENT_DAY || 30),
 };

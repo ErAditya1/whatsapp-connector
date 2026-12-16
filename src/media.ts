@@ -89,6 +89,7 @@ export function detectMedia(message: proto.IMessage | null | undefined): MediaIn
 export async function buildMediaPayload(
   info: MediaInfo,
   download: () => Promise<Buffer>,
+  enabled = true,
 ): Promise<{
   kind: MediaKind;
   data: string | null;
@@ -106,6 +107,7 @@ export async function buildMediaPayload(
     voice: info.voice,
     sticker: info.sticker,
   };
+  if (!enabled) return { ...base, data: null, error: 'Media saving is turned off' };
   if (info.viewOnce) return { ...base, data: null, error: 'View-once media is not saved' };
   if ((info.size ?? 0) > MAX_MEDIA_BYTES) return { ...base, data: null, tooLarge: true };
   try {

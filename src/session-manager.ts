@@ -316,6 +316,7 @@ export class SessionManager {
                     reuploadRequest: sock.updateMediaMessage,
                   },
                 ) as Promise<Buffer>,
+              config.inboundMediaEnabled,
             )
           : undefined;
         if (media?.error) {

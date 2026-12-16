@@ -64,3 +64,12 @@ describe('buildMediaPayload', () => {
     expect(p.error).toContain('403 expired');
   });
 });
+
+describe('INBOUND_MEDIA_ENABLED=false', () => {
+  it('does not download', async () => {
+    const download = jest.fn();
+    const p = await buildMediaPayload({ kind: 'image' }, download, false);
+    expect(p).toMatchObject({ data: null, error: 'Media saving is turned off' });
+    expect(download).not.toHaveBeenCalled();
+  });
+});
