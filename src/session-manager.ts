@@ -496,7 +496,10 @@ export class SessionManager {
   /** The LID the contact last wrote from, if WhatsApp addressed them by LID; else their phone JID. */
   private async resolveJid(channelId: string, toPhone: string): Promise<string> {
     const cleanPhone = toPhone.replace(/\D/g, '');
-    const lid = await this.redis.hget(this.lidMapKey(channelId), cleanPhone).catch(() => null);
+    const lid =
+      (await this.redis.hget(this.lidMapKey(channelId), cleanPhone).catch(() => null)) ||
+      // Mappings saved by the earlier hotfix on the server, under its own key.
+      (await this.redis.hget(`wa:lidmap:${channelId}`, cleanPhone).catch(() => null));
     return lid || `${cleanPhone}@s.whatsapp.net`;
   }
 
