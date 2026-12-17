@@ -16,6 +16,7 @@ import { RedisLeaseManager } from './lease';
 import { useDbAuthState } from './db-auth-state';
 import { GatewayPolicy } from './policy';
 import { MAX_MEDIA_BYTES, buildMediaPayload, detectMedia } from './media';
+import { legacyLidMapKey, phoneForChat } from './lid';
 
 export class SessionManager {
   private readonly logger = pino({ level: process.env.LOG_LEVEL || 'info' });
@@ -281,20 +282,21 @@ export class SessionManager {
 
         // Baileys v6.7+ uses @lid JIDs alongside senderPn / remoteJidAlt
         const keyAny = m.key as { senderPn?: string; remoteJidAlt?: string };
-        const resolvedJid =
-          remoteJid.endsWith('@lid') && (keyAny.senderPn || keyAny.remoteJidAlt)
-            ? (keyAny.senderPn || keyAny.remoteJidAlt)!
-            : remoteJid;
-
-        const phone = resolvedJid.split('@')[0];
-        if (remoteJid.endsWith('@lid') && resolvedJid !== remoteJid) {
-          // Replies to a LID-addressed chat must go to the LID; sending to the phone JID fails.
-          await this.redis
-            .hset(this.lidMapKey(channelId), phone, remoteJid)
-            .catch((err) => this.logger.warn({ channelId, err: String(err) }, 'Could not store LID mapping'));
+        const fromMe = Boolean(m.key?.fromMe);
+        const phone = await phoneForChat(this.redis, channelId, remoteJid, keyAny, (err) =>
+          this.logger.warn({ channelId, err: String(err) }, 'Could not store LID mapping'),
+        );
+        if (!phone) {
+          // A LID chat whose real number WhatsApp did not give us. Saving the LID digits as a
+          // phone number creates a fake duplicate contact, so skip it. Only the owner's own
+          // messages (fromMe) should land here; log anything else so we notice.
+          this.logger[fromMe ? 'debug' : 'warn'](
+            { channelId, fromMe },
+            'Skipped message from a LID chat with no known phone number',
+          );
+          continue;
         }
         const waMessageId = m.key?.id || `baileys-${Date.now()}-${Math.random()}`;
-        const fromMe = Boolean(m.key?.fromMe);
         const mediaInfo = detectMedia(m.message);
         const textBody =
           m.message?.conversation ||
@@ -332,7 +334,8 @@ export class SessionManager {
             channelId,
             organizationId: channel.organizationId,
             fromPhone: phone,
-            pushName: m.pushName || undefined,
+            // On the owner's own messages pushName is the owner's name, not the contact's.
+            pushName: fromMe ? undefined : m.pushName || undefined,
             waMessageId,
             fromMe,
             text: textBody,
@@ -493,13 +496,14 @@ export class SessionManager {
     return `gateway:lidmap:${channelId}`;
   }
 
+
   /** The LID the contact last wrote from, if WhatsApp addressed them by LID; else their phone JID. */
   private async resolveJid(channelId: string, toPhone: string): Promise<string> {
     const cleanPhone = toPhone.replace(/\D/g, '');
     const lid =
       (await this.redis.hget(this.lidMapKey(channelId), cleanPhone).catch(() => null)) ||
       // Mappings saved by the earlier hotfix on the server, under its own key.
-      (await this.redis.hget(`wa:lidmap:${channelId}`, cleanPhone).catch(() => null));
+      (await this.redis.hget(legacyLidMapKey(channelId), cleanPhone).catch(() => null));
     return lid || `${cleanPhone}@s.whatsapp.net`;
   }
 
